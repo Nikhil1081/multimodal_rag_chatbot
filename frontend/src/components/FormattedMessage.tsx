@@ -1,4 +1,5 @@
 import React from 'react'
+import { MermaidDiagram } from './MermaidDiagram'
 
 function cleanMathSymbols(text: string): string {
   return text.replace(/\$([^$\n]+)\$/g, (_, expr: string) => {
@@ -97,8 +98,13 @@ export function FormattedMessage({ text }: { text: string }) {
         if (seg.startsWith('```') && seg.endsWith('```')) {
           const inner = seg.slice(3, -3)
           const firstNewline = inner.indexOf('\n')
-          const lang = firstNewline >= 0 ? inner.slice(0, firstNewline).trim() : ''
+          const lang = firstNewline >= 0 ? inner.slice(0, firstNewline).trim().toLowerCase() : ''
           const code = firstNewline >= 0 ? inner.slice(firstNewline + 1) : inner
+
+          if (lang === 'mermaid') {
+            return <MermaidDiagram key={segIdx} code={code} />
+          }
+
           return (
             <div key={segIdx} className="overflow-hidden rounded-xl border border-slate-700/70 bg-slate-950/90">
               {lang ? (
@@ -111,7 +117,12 @@ export function FormattedMessage({ text }: { text: string }) {
           )
         }
 
-        const lines = seg.split('\n')
+        // If a ```mermaid fence is still open during SSE streaming, avoid flashing partial raw syntax
+        const openFenceIdx = seg.indexOf('```mermaid')
+        const effectiveSeg = openFenceIdx >= 0 ? seg.slice(0, openFenceIdx) : seg
+        const hasStreamingDiagram = openFenceIdx >= 0
+
+        const lines = effectiveSeg.split('\n')
         const blocks: React.ReactNode[] = []
 
         for (let i = 0; i < lines.length; i++) {
@@ -240,6 +251,12 @@ export function FormattedMessage({ text }: { text: string }) {
         return (
           <div key={segIdx} className="space-y-1.5">
             {blocks}
+            {hasStreamingDiagram ? (
+              <div className="my-2 flex items-center gap-2 rounded-xl border border-cyan-400/25 bg-slate-950/80 px-3 py-2.5 text-xs text-cyan-300">
+                <span className="h-2 w-2 rounded-full bg-cyan-400 animate-ping" />
+                Drawing diagram...
+              </div>
+            ) : null}
           </div>
         )
       })}
