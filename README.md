@@ -139,6 +139,37 @@ Open **http://localhost:5173/** in your browser.
 
 `streamlit_app.py` provides a self-contained single-service alternative with **Login / Register / Forgot Password** (stored in local SQLite `data/auth.db` with salted hashes) and a **Continue as guest** mode.
 
+### Deploy the React frontend to Firebase and API to Render
+
+Firebase Hosting serves the React site; it does not run this Python API. This setup deploys the FastAPI backend to Render and gives it a persistent disk for the SQLite index.
+
+1. Push this project to a GitHub repository. Create a Firebase project in the [Firebase Console](https://console.firebase.google.com/) and install/login to the Firebase CLI:
+
+   ```powershell
+   npm install -g firebase-tools
+   firebase login
+   firebase projects:list
+   ```
+
+2. In Render, create a **Blueprint** from the GitHub repository and deploy the `render.yaml` service. In the new service's environment settings, set:
+   - `GEMINI_API_KEY` to your Google AI Studio key.
+   - `CORS_ORIGINS` to both Firebase Hosting origins, separated by a comma: `https://YOUR_PROJECT_ID.web.app,https://YOUR_PROJECT_ID.firebaseapp.com`.
+
+   Render exposes the API URL after deployment, for example `https://btech-ai-study-api.onrender.com`. Confirm it responds at `/health`.
+
+3. From the project root in PowerShell, build with the real Render API URL and deploy Firebase Hosting:
+
+   ```powershell
+   $env:VITE_BACKEND_URL = "https://YOUR_RENDER_SERVICE.onrender.com"
+   npm --prefix frontend install
+   npm --prefix frontend run build
+   firebase deploy --project YOUR_FIREBASE_PROJECT_ID --only hosting
+   ```
+
+   The deployed site is available at `https://YOUR_PROJECT_ID.web.app`. If you change the API URL, rebuild and redeploy the frontend; Vite embeds `VITE_BACKEND_URL` at build time.
+
+The Render blueprint uses a **paid Starter web service** and a 1 GB persistent disk. Render's free service does not provide persistent disks; without one, the SQLite index can be lost when the service restarts or redeploys. The Gemini key is configured as a Render secret and is never placed in the frontend.
+
 ### Run Locally
 
 Use an environment matching the root `requirements.txt` (`pydantic<2`), and set `GEMINI_API_KEY` as an environment variable or in `.streamlit/secrets.toml`:
