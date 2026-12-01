@@ -1,11 +1,45 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react'
-import { backendUrl, chatOnce, chatStream, ingestImage, ingestPdf, ingestText, listSubjects } from './api'
-import type { AnswerMode, ChunkRef } from './types'
+import {
+  backendUrl,
+  chatOnce,
+  chatStream,
+  checkHealth,
+  ingestImage,
+  ingestPdf,
+  ingestText,
+  listSubjects
+} from './api'
+import { FormattedMessage } from './components/FormattedMessage'
+import type { AnswerMode, ChunkRef, IngestResponse } from './types'
 
 type ChatMsg = {
   role: 'user' | 'assistant'
   text: string
   chunks?: ChunkRef[]
+}
+
+type IngestTab = 'pdf' | 'image' | 'notes'
+
+const ANSWER_MODES: { value: AnswerMode; label: string; hint: string }[] = [
+  { value: 'short', label: 'Short', hint: '2 marks' },
+  { value: '5_mark', label: '5-Mark', hint: 'Standard' },
+  { value: '10_mark', label: '10-Mark', hint: 'Essay' },
+  { value: 'detailed', label: 'Detailed', hint: 'Deep dive' },
+  { value: 'numerical', label: 'Numerical', hint: 'Step-by-step' }
+]
+
+const QUICK_SUBJECTS = ['DBMS', 'OS', 'DSA', 'CN', 'COA']
+
+const STARTER_PROMPTS = [
+  'Explain 2-phase locking with an example',
+  'Compare paging and segmentation in OS',
+  'Solve a numerical on B+ Tree node order'
+]
+
+function formatBytes(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`
+  return `${(bytes / (1024 * 1024)).toFixed(2)} MB`
 }
 
 function useSpeechToText() {
@@ -43,45 +77,78 @@ function useSpeechToText() {
 }
 
 export default function App() {
+  const [backendOnline, setBackendOnline] = useState<boolean | null>(null)
   const [subjects, setSubjects] = useState<string[]>([])
   const [subject, setSubject] = useState('DBMS')
   const [unit, setUnit] = useState('')
   const [topic, setTopic] = useState('')
 
   const [mode, setMode] = useState<AnswerMode>('5_mark')
+  const [topK, setTopK] = useState(6)
   const [question, setQuestion] = useState('')
 
+  const [ingestTab, setIngestTab] = useState<IngestTab>('pdf')
   const [uploadPdf, setUploadPdf] = useState<File | null>(null)
   const [uploadImg, setUploadImg] = useState<File | null>(null)
+  const [imgPreviewUrl, setImgPreviewUrl] = useState<string | null>(null)
   const [imgKind, setImgKind] = useState<'handwritten' | 'diagram'>('handwritten')
+  const [notesSource, setNotesSource] = useState('typed-notes')
   const [notes, setNotes] = useState('')
 
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
+  const [ingestSuccess, setIngestSuccess] = useState<IngestResponse | null>(null)
+  const [copiedIdx, setCopiedIdx] = useState<number | null>(null)
 
   const [messages, setMessages] = useState<ChatMsg[]>([])
   const bottomRef = useRef<HTMLDivElement | null>(null)
-
   const speech = useSpeechToText()
 
-  const canAsk = useMemo(() => subject.trim().length > 0 && question.trim().length > 0 && !busy, [subject, question, busy])
+  const canAsk = useMemo(
+    () => subject.trim().length >= 2 && question.trim().length >= 2 && !busy,
+    [subject, question, busy]
+  )
 
-  useEffect(() => {
-    listSubjects()
-      .then((s) => {
+  const allSubjectSuggestions = useMemo(() => {
+    const merged = new Set<string>([...subjects, ...QUICK_SUBJECTS])
+    return Array.from(merged)
+  }, [subjects])
+
+  async function syncBackend() {
+    const healthy = await checkHealth()
+    setBackendOnline(healthy)
+    if (healthy) {
+      try {
+        const s = await listSubjects()
         setSubjects(s)
         if (s.length > 0 && !s.includes(subject)) setSubject(s[0])
-      })
-      .catch(() => {
-        // ignore; backend might be down
-      })
+      } catch {
+        // ignore subject fetch errors when offline
+      }
+    }
+  }
+
+  useEffect(() => {
+    syncBackend()
   }, [])
 
   useEffect(() => {
     bottomRef.current?.scrollIntoView({ behavior: 'smooth' })
   }, [messages])
 
+  useEffect(() => {
+    if (!uploadImg) {
+      setImgPreviewUrl(null)
+      return
+    }
+    const url = URL.createObjectURL(uploadImg)
+    setImgPreviewUrl(url)
+    return () => URL.revokeObjectURL(url)
+  }, [uploadImg])
+
   async function refreshSubjects() {
+    const healthy = await checkHealth()
+    setBackendOnline(healthy)
     const s = await listSubjects()
     setSubjects(s)
   }
@@ -89,9 +156,11 @@ export default function App() {
   async function onIngestPdf() {
     if (!uploadPdf) return
     setError(null)
+    setIngestSuccess(null)
     setBusy(true)
     try {
-      await ingestPdf({ subject, unit: unit || undefined, topic: topic || undefined, file: uploadPdf })
+      const res = await ingestPdf({ subject, unit: unit || undefined, topic: topic || undefined, file: uploadPdf })
+      setIngestSuccess(res)
       setUploadPdf(null)
       await refreshSubjects()
     } catch (e: any) {
@@ -104,9 +173,17 @@ export default function App() {
   async function onIngestImage() {
     if (!uploadImg) return
     setError(null)
+    setIngestSuccess(null)
     setBusy(true)
     try {
-      await ingestImage({ subject, unit: unit || undefined, topic: topic || undefined, kind: imgKind, file: uploadImg })
+      const res = await ingestImage({
+        subject,
+        unit: unit || undefined,
+        topic: topic || undefined,
+        kind: imgKind,
+        file: uploadImg
+      })
+      setIngestSuccess(res)
       setUploadImg(null)
       await refreshSubjects()
     } catch (e: any) {
@@ -119,9 +196,17 @@ export default function App() {
   async function onIngestNotes() {
     if (!notes.trim()) return
     setError(null)
+    setIngestSuccess(null)
     setBusy(true)
     try {
-      await ingestText({ subject, unit: unit || undefined, topic: topic || undefined, text: notes, source_name: 'typed-notes' })
+      const res = await ingestText({
+        subject,
+        unit: unit || undefined,
+        topic: topic || undefined,
+        text: notes,
+        source_name: notesSource.trim() || 'typed-notes'
+      })
+      setIngestSuccess(res)
       setNotes('')
       await refreshSubjects()
     } catch (e: any) {
@@ -131,26 +216,24 @@ export default function App() {
     }
   }
 
-  async function onAskStream() {
-    if (!canAsk) return
+  async function onAskStream(overrideQuestion?: string) {
+    const q = (overrideQuestion ?? question).trim()
+    if (subject.trim().length < 2 || q.length < 2 || busy) return
     setError(null)
+    if (!overrideQuestion) setQuestion('')
 
-    const q = question.trim()
-    setQuestion('')
-
-    setMessages((m: ChatMsg[]) => [...m, { role: 'user', text: q }, { role: 'assistant', text: '' }])
-
+    setMessages((m) => [...m, { role: 'user', text: q }, { role: 'assistant', text: '' }])
     setBusy(true)
     let stop: null | (() => void) = null
 
     try {
       stop = chatStream({
-        subject,
+        subject: subject.trim(),
         question: q,
         mode,
-        top_k: 6,
+        top_k: topK,
         onToken: (t) => {
-          setMessages((prev: ChatMsg[]) => {
+          setMessages((prev) => {
             const next = [...prev]
             const last = next[next.length - 1]
             if (!last || last.role !== 'assistant') return prev
@@ -161,7 +244,7 @@ export default function App() {
         onDone: (json) => {
           try {
             const chunks = JSON.parse(json) as ChunkRef[]
-            setMessages((prev: ChatMsg[]) => {
+            setMessages((prev) => {
               const next = [...prev]
               const last = next[next.length - 1]
               if (last && last.role === 'assistant') last.chunks = chunks
@@ -172,10 +255,9 @@ export default function App() {
           }
           setBusy(false)
         },
-        onError: (e) => {
+        onError: () => {
           setBusy(false)
-          setError('Streaming error. Check backend and CORS.')
-          console.error(e)
+          setError('Streaming error. Check that the backend is running and GEMINI_API_KEY is valid.')
         }
       })
     } catch (e: any) {
@@ -191,11 +273,11 @@ export default function App() {
     const q = question.trim()
     setQuestion('')
     setBusy(true)
-    setMessages((m: ChatMsg[]) => [...m, { role: 'user', text: q }])
+    setMessages((m) => [...m, { role: 'user', text: q }])
 
     try {
-      const res = await chatOnce({ subject, question: q, mode, top_k: 6 })
-      setMessages((m: ChatMsg[]) => [...m, { role: 'assistant', text: res.answer, chunks: res.chunks_used }])
+      const res = await chatOnce({ subject: subject.trim(), question: q, mode, top_k: topK })
+      setMessages((m) => [...m, { role: 'assistant', text: res.answer, chunks: res.chunks_used }])
     } catch (e: any) {
       setError(e?.message || String(e))
     } finally {
@@ -203,244 +285,531 @@ export default function App() {
     }
   }
 
+  async function copyAnswer(text: string, idx: number) {
+    try {
+      await navigator.clipboard.writeText(text)
+      setCopiedIdx(idx)
+      setTimeout(() => setCopiedIdx((cur) => (cur === idx ? null : cur)), 1600)
+    } catch {
+      // clipboard unavailable
+    }
+  }
+
+  const activeModeLabel = ANSWER_MODES.find((m) => m.value === mode)?.label ?? mode
+
   return (
-    <div className="min-h-screen">
-      <header className="border-b bg-white">
-        <div className="mx-auto max-w-6xl px-4 py-3 flex items-center justify-between">
-          <div>
-            <div className="text-lg font-semibold">B.Tech Multimodal Study RAG Assistant</div>
-            <div className="text-xs text-gray-500">Backend: {backendUrl()}</div>
-          </div>
-          <button
-            className="text-sm px-3 py-1.5 rounded border bg-white hover:bg-gray-50"
-            onClick={() => refreshSubjects().catch(() => {})}
-            disabled={busy}
-          >
-            Refresh subjects
-          </button>
-        </div>
-      </header>
+    <div className="tech-bg relative min-h-screen text-slate-100">
+      <div className="tech-grid pointer-events-none fixed inset-0 z-0" />
 
-      <main className="mx-auto max-w-6xl px-4 py-4 grid grid-cols-1 lg:grid-cols-3 gap-4">
-        <section className="lg:col-span-1 space-y-4">
-          <div className="rounded border bg-white p-3">
-            <div className="font-medium mb-2">Study context</div>
-            <label className="text-sm text-gray-600">Subject</label>
-            <div className="flex gap-2 mt-1">
-              <input
-                className="flex-1 rounded border px-2 py-1.5"
-                value={subject}
-                onChange={(e: React.ChangeEvent<HTMLInputElement>) => setSubject(e.target.value)}
-                placeholder="DBMS / OS / DSA ..."
-              />
-              <select
-                className="rounded border px-2 py-1.5"
-                value={subject}
-                onChange={(e: React.ChangeEvent<HTMLSelectElement>) => setSubject(e.target.value)}
-              >
-                {[subject, ...subjects.filter((s: string) => s !== subject)].map((s: string) => (
-                  <option key={s} value={s}>
-                    {s}
-                  </option>
-                ))}
-              </select>
-            </div>
-
-            <div className="grid grid-cols-2 gap-2 mt-3">
-              <div>
-                <label className="text-sm text-gray-600">Unit (optional)</label>
-                <input
-                  className="w-full rounded border px-2 py-1.5 mt-1"
-                  value={unit}
-                  onChange={(e: React.ChangeEvent<HTMLInputElement>) => setUnit(e.target.value)}
-                />
+      <div className="relative z-10 mx-auto flex min-h-screen max-w-7xl flex-col px-4 py-4 sm:px-6 lg:px-8">
+        {/* Header */}
+        <header className="glass-panel mb-5 rounded-2xl px-5 py-4">
+          <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+            <div className="flex items-start gap-3.5">
+              <div className="flex h-11 w-11 shrink-0 items-center justify-center rounded-xl bg-gradient-to-br from-cyan-400/25 via-sky-500/20 to-violet-500/25 border border-cyan-400/30 shadow-lg shadow-cyan-500/10">
+                <svg className="h-6 w-6 text-cyan-300" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={1.8}>
+                  <path strokeLinecap="round" strokeLinejoin="round" d="M12 6.253v13m0-13C10.832 5.477 9.246 5 7.5 5S4.168 5.477 3 6.253v13C4.168 18.477 5.754 18 7.5 18s3.332.477 4.5 1.253m0-13C13.168 5.477 14.754 5 16.5 5c1.747 0 3.332.477 4.5 1.253v13C19.832 18.477 18.247 18 16.5 18c-1.746 0-3.332.477-4.5 1.253" />
+                </svg>
               </div>
               <div>
-                <label className="text-sm text-gray-600">Topic (optional)</label>
-                <input
-                  className="w-full rounded border px-2 py-1.5 mt-1"
-                  value={topic}
-                  onChange={(e: React.ChangeEvent<HTMLInputElement>) => setTopic(e.target.value)}
+                <div className="flex flex-wrap items-center gap-2">
+                  <h1 className="bg-gradient-to-r from-cyan-200 via-white to-violet-200 bg-clip-text text-xl font-bold tracking-tight text-transparent">
+                    B.Tech Multimodal Study RAG Assistant
+                  </h1>
+                  <span className="rounded-full border border-cyan-400/25 bg-cyan-400/10 px-2.5 py-0.5 text-[11px] font-medium text-cyan-200">
+                    Gemini RAG
+                  </span>
+                </div>
+                <p className="mt-0.5 text-xs text-slate-400">
+                  Index PDFs, handwritten notes &amp; diagrams — generate structured university exam answers with citations.
+                </p>
+              </div>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2.5">
+              <div
+                className="flex items-center gap-2 rounded-xl border border-slate-700/70 bg-slate-900/70 px-3 py-1.5 text-xs"
+                title={backendUrl()}
+              >
+                <span
+                  className={`h-2 w-2 rounded-full ${
+                    backendOnline === true
+                      ? 'bg-emerald-400 shadow-[0_0_8px_rgba(52,211,153,0.8)]'
+                      : backendOnline === false
+                        ? 'bg-rose-400'
+                        : 'bg-amber-400 animate-pulse'
+                  }`}
                 />
+                <span className="text-slate-300">
+                  {backendOnline === true ? 'API Online' : backendOnline === false ? 'API Offline' : 'Checking API'}
+                </span>
+                <span className="hidden font-mono text-[11px] text-slate-500 md:inline">({backendUrl()})</span>
               </div>
-            </div>
 
-            <div className="mt-3">
-              <label className="text-sm text-gray-600">Answer mode</label>
-              <select className="w-full rounded border px-2 py-1.5 mt-1" value={mode} onChange={(e) => setMode(e.target.value as AnswerMode)}>
-                <option value="short">Short (2 marks)</option>
-                <option value="5_mark">5-mark university</option>
-                <option value="10_mark">10-mark university</option>
-                <option value="detailed">Detailed</option>
-                <option value="numerical">Numerical</option>
-              </select>
-            </div>
-          </div>
-
-          <div className="rounded border bg-white p-3 space-y-3">
-            <div className="font-medium">Ingest study material</div>
-
-            <div className="rounded border p-2">
-              <div className="text-sm font-medium">PDF</div>
-              <input
-                type="file"
-                accept="application/pdf"
-                onChange={(e: React.ChangeEvent<HTMLInputElement>) => setUploadPdf(e.target.files?.[0] || null)}
-                className="mt-2 block w-full text-sm"
-              />
               <button
-                className="mt-2 w-full rounded bg-gray-900 text-white px-3 py-2 text-sm disabled:opacity-50"
-                disabled={!uploadPdf || busy}
-                onClick={() => onIngestPdf()}
+                className="rounded-xl border border-cyan-400/25 bg-cyan-500/10 px-3 py-1.5 text-xs font-medium text-cyan-200 transition hover:bg-cyan-500/20 disabled:opacity-50"
+                onClick={() => refreshSubjects().catch(() => {})}
+                disabled={busy}
               >
-                Upload PDF
-              </button>
-            </div>
-
-            <div className="rounded border p-2">
-              <div className="text-sm font-medium">Image (handwritten/diagram)</div>
-              <div className="flex gap-2 mt-2">
-                <select
-                  className="rounded border px-2 py-1.5 text-sm"
-                  value={imgKind}
-                  onChange={(e: React.ChangeEvent<HTMLSelectElement>) => setImgKind(e.target.value as any)}
-                >
-                  <option value="handwritten">Handwritten</option>
-                  <option value="diagram">Diagram</option>
-                </select>
-                <input
-                  type="file"
-                  accept="image/*"
-                  onChange={(e: React.ChangeEvent<HTMLInputElement>) => setUploadImg(e.target.files?.[0] || null)}
-                  className="flex-1 block w-full text-sm"
-                />
-              </div>
-              <button
-                className="mt-2 w-full rounded bg-gray-900 text-white px-3 py-2 text-sm disabled:opacity-50"
-                disabled={!uploadImg || busy}
-                onClick={() => onIngestImage()}
-              >
-                Upload Image
-              </button>
-            </div>
-
-            <div className="rounded border p-2">
-              <div className="text-sm font-medium">Typed notes</div>
-              <textarea
-                className="mt-2 w-full rounded border p-2 text-sm min-h-24"
-                value={notes}
-                onChange={(e: React.ChangeEvent<HTMLTextAreaElement>) => setNotes(e.target.value)}
-                placeholder="Paste notes here..."
-              />
-              <button
-                className="mt-2 w-full rounded bg-gray-900 text-white px-3 py-2 text-sm disabled:opacity-50"
-                disabled={!notes.trim() || busy}
-                onClick={() => onIngestNotes()}
-              >
-                Ingest Notes
+                Sync Subjects
               </button>
             </div>
           </div>
+        </header>
 
-          {error ? (
-            <div className="rounded border border-red-200 bg-red-50 p-3 text-sm text-red-700">{error}</div>
-          ) : null}
-
-          <div className="rounded border bg-white p-3 text-sm text-gray-600">
-            <div className="font-medium text-gray-800 mb-1">Setup note</div>
-            Backend must have <code className="font-mono">GEMINI_API_KEY</code> set in <code className="font-mono">backend/.env</code>.
-          </div>
-        </section>
-
-        <section className="lg:col-span-2 rounded border bg-white flex flex-col min-h-[70vh]">
-          <div className="border-b px-3 py-2 font-medium">Chat</div>
-
-          <div className="flex-1 p-3 overflow-auto space-y-3">
-            {messages.length === 0 ? (
-              <div className="text-sm text-gray-500">
-                Upload material, then ask a doubt like: <span className="font-mono">Explain 2-phase locking with example</span>
+        {/* Main Workspace Grid */}
+        <main className="grid flex-1 grid-cols-1 gap-5 lg:grid-cols-12">
+          {/* Left Sidebar: Context + Multimodal Ingestion */}
+          <aside className="space-y-5 lg:col-span-4">
+            {/* Study Context */}
+            <section className="glass-panel rounded-2xl p-4 space-y-4">
+              <div className="flex items-center justify-between">
+                <h2 className="text-sm font-semibold uppercase tracking-wider text-cyan-300">Study Context</h2>
+                <span className="text-[11px] text-slate-400">{subjects.length} indexed</span>
               </div>
-            ) : null}
 
-            {messages.map((m, idx) => (
-              <div key={idx} className={m.role === 'user' ? 'flex justify-end' : 'flex justify-start'}>
-                <div
-                  className={
-                    (m.role === 'user'
-                      ? 'bg-gray-900 text-white'
-                      : 'bg-gray-100 text-gray-900') +
-                    ' max-w-[85%] rounded px-3 py-2 text-sm whitespace-pre-wrap'
-                  }
-                >
-                  {m.text || (m.role === 'assistant' && busy && idx === messages.length - 1 ? '...' : '')}
-                  {m.role === 'assistant' && m.chunks && m.chunks.length > 0 ? (
-                    <div className="mt-2 text-xs text-gray-600">
-                      Sources: {m.chunks.slice(0, 3).map((c, i) => (
-                        <span key={i} className="mr-2">
-                          {c.source_name}{c.page ? ` p.${c.page}` : ''}
-                        </span>
+              <div>
+                <label className="text-xs font-medium text-slate-300">Subject</label>
+                <div className="mt-1.5 flex gap-2">
+                  <input
+                    className="w-full rounded-xl border border-slate-700/80 bg-slate-900/80 px-3 py-2 text-sm text-white placeholder-slate-500 outline-none transition focus:border-cyan-400/60 focus:ring-2 focus:ring-cyan-400/15"
+                    value={subject}
+                    onChange={(e) => setSubject(e.target.value)}
+                    placeholder="e.g. DBMS, OS, DSA..."
+                  />
+                  {subjects.length > 0 ? (
+                    <select
+                      className="rounded-xl border border-slate-700/80 bg-slate-900/80 px-2.5 py-2 text-xs text-slate-200 outline-none focus:border-cyan-400/60"
+                      value={subjects.includes(subject) ? subject : ''}
+                      onChange={(e) => {
+                        if (e.target.value) setSubject(e.target.value)
+                      }}
+                    >
+                      <option value="">Indexed...</option>
+                      {subjects.map((s) => (
+                        <option key={s} value={s}>
+                          {s}
+                        </option>
                       ))}
-                    </div>
+                    </select>
                   ) : null}
                 </div>
+
+                <div className="mt-2 flex flex-wrap gap-1.5">
+                  {allSubjectSuggestions.slice(0, 7).map((s) => (
+                    <button
+                      key={s}
+                      type="button"
+                      onClick={() => setSubject(s)}
+                      className={`rounded-lg px-2.5 py-1 text-[11px] font-medium transition ${
+                        subject === s
+                          ? 'border border-cyan-400/50 bg-cyan-400/20 text-cyan-200'
+                          : 'border border-slate-700/70 bg-slate-900/60 text-slate-400 hover:border-slate-600 hover:text-slate-200'
+                      }`}
+                    >
+                      {s}
+                    </button>
+                  ))}
+                </div>
               </div>
-            ))}
-            <div ref={bottomRef} />
-          </div>
 
-          <div className="border-t p-3">
-            <div className="flex gap-2">
-              <input
-                className="flex-1 rounded border px-3 py-2 text-sm"
-                value={question}
-                onChange={(e: React.ChangeEvent<HTMLInputElement>) => setQuestion(e.target.value)}
-                onKeyDown={(e: React.KeyboardEvent<HTMLInputElement>) => {
-                  if (e.key === 'Enter' && !e.shiftKey) {
-                    e.preventDefault()
-                    onAskStream().catch(() => {})
-                  }
-                }}
-                placeholder="Ask your doubt..."
-                disabled={busy}
-              />
-              <button
-                className="rounded bg-gray-900 text-white px-3 py-2 text-sm disabled:opacity-50"
-                onClick={() => onAskStream()}
-                disabled={!canAsk}
-              >
-                Ask (stream)
-              </button>
-              <button
-                className="rounded border px-3 py-2 text-sm disabled:opacity-50"
-                onClick={() => onAskOnce()}
-                disabled={!canAsk}
-              >
-                Ask
-              </button>
-            </div>
+              <div className="grid grid-cols-2 gap-2.5">
+                <div>
+                  <label className="text-xs font-medium text-slate-300">Unit (optional)</label>
+                  <input
+                    className="mt-1 w-full rounded-xl border border-slate-700/80 bg-slate-900/80 px-3 py-1.5 text-sm text-white placeholder-slate-500 outline-none focus:border-cyan-400/60"
+                    value={unit}
+                    onChange={(e) => setUnit(e.target.value)}
+                    placeholder="Unit 3"
+                  />
+                </div>
+                <div>
+                  <label className="text-xs font-medium text-slate-300">Topic (optional)</label>
+                  <input
+                    className="mt-1 w-full rounded-xl border border-slate-700/80 bg-slate-900/80 px-3 py-1.5 text-sm text-white placeholder-slate-500 outline-none focus:border-cyan-400/60"
+                    value={topic}
+                    onChange={(e) => setTopic(e.target.value)}
+                    placeholder="Concurrency"
+                  />
+                </div>
+              </div>
 
-            <div className="mt-2 flex items-center justify-between">
-              <div className="text-xs text-gray-500">Tip: press Enter to send</div>
-              {speech.supported ? (
+              <div>
+                <div className="flex items-center justify-between">
+                  <label className="text-xs font-medium text-slate-300">Answer Format</label>
+                  <span className="text-[11px] text-violet-300">{activeModeLabel}</span>
+                </div>
+                <div className="mt-1.5 grid grid-cols-3 gap-1.5 sm:grid-cols-5 lg:grid-cols-3">
+                  {ANSWER_MODES.map((m) => (
+                    <button
+                      key={m.value}
+                      type="button"
+                      onClick={() => setMode(m.value)}
+                      className={`rounded-xl border px-2 py-1.5 text-left transition ${
+                        mode === m.value
+                          ? 'border-violet-400/60 bg-violet-500/20 text-white shadow-sm shadow-violet-500/20'
+                          : 'border-slate-700/70 bg-slate-900/60 text-slate-400 hover:border-slate-600 hover:text-slate-200'
+                      }`}
+                    >
+                      <div className="text-xs font-semibold leading-tight">{m.label}</div>
+                      <div className="text-[10px] opacity-75">{m.hint}</div>
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              <div>
+                <div className="flex items-center justify-between text-xs">
+                  <label className="font-medium text-slate-300">Retrieved Chunks (Top-K)</label>
+                  <span className="font-mono text-cyan-300">{topK}</span>
+                </div>
+                <input
+                  type="range"
+                  min={2}
+                  max={12}
+                  value={topK}
+                  onChange={(e) => setTopK(Number(e.target.value))}
+                  className="mt-1.5 w-full accent-cyan-400"
+                />
+              </div>
+            </section>
+
+            {/* Multimodal Ingest Panel */}
+            <section className="glass-panel rounded-2xl p-4 space-y-3.5">
+              <div className="flex items-center justify-between">
+                <h2 className="text-sm font-semibold uppercase tracking-wider text-violet-300">Knowledge Base Ingest</h2>
+              </div>
+
+              <div className="grid grid-cols-3 gap-1.5 rounded-xl bg-slate-950/70 p-1 border border-slate-800">
+                {(
+                  [
+                    { id: 'pdf', label: 'PDF' },
+                    { id: 'image', label: 'Image' },
+                    { id: 'notes', label: 'Notes' }
+                  ] as const
+                ).map((t) => (
+                  <button
+                    key={t.id}
+                    type="button"
+                    onClick={() => setIngestTab(t.id)}
+                    className={`rounded-lg py-1.5 text-xs font-medium transition ${
+                      ingestTab === t.id
+                        ? 'bg-gradient-to-r from-cyan-500/25 to-violet-500/25 text-white border border-cyan-400/30'
+                        : 'text-slate-400 hover:text-slate-200'
+                    }`}
+                  >
+                    {t.label}
+                  </button>
+                ))}
+              </div>
+
+              {ingestTab === 'pdf' ? (
+                <div className="glass-subpanel rounded-xl p-3 space-y-3">
+                  <label className="flex cursor-pointer flex-col items-center justify-center rounded-xl border border-dashed border-slate-600/80 bg-slate-900/50 px-3 py-5 text-center transition hover:border-cyan-400/50 hover:bg-slate-900/80">
+                    <svg className="mb-1.5 h-6 w-6 text-cyan-300" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={1.6}>
+                      <path strokeLinecap="round" strokeLinejoin="round" d="M7 16a4 4 0 01-.88-7.903A5 5 0 1115.9 6L16 6a5 5 0 011 9.9M15 13l-3-3m0 0l-3 3m3-3v12" />
+                    </svg>
+                    <span className="text-xs font-medium text-slate-200">
+                      {uploadPdf ? uploadPdf.name : 'Choose a PDF textbook or lecture slides'}
+                    </span>
+                    <span className="mt-0.5 text-[11px] text-slate-400">
+                      {uploadPdf ? formatBytes(uploadPdf.size) : 'Extracted page-by-page with citations'}
+                    </span>
+                    <input
+                      type="file"
+                      accept="application/pdf"
+                      onChange={(e) => setUploadPdf(e.target.files?.[0] || null)}
+                      className="hidden"
+                    />
+                  </label>
+
+                  <button
+                    className="w-full rounded-xl bg-gradient-to-r from-cyan-500 to-sky-500 px-3 py-2 text-xs font-semibold text-slate-950 shadow-lg shadow-cyan-500/20 transition hover:brightness-110 disabled:opacity-40"
+                    disabled={!uploadPdf || !subject.trim() || busy}
+                    onClick={() => onIngestPdf()}
+                  >
+                    {busy ? 'Processing...' : 'Upload & Index PDF'}
+                  </button>
+                </div>
+              ) : null}
+
+              {ingestTab === 'image' ? (
+                <div className="glass-subpanel rounded-xl p-3 space-y-3">
+                  <div className="grid grid-cols-2 gap-1.5">
+                    {(['handwritten', 'diagram'] as const).map((k) => (
+                      <button
+                        key={k}
+                        type="button"
+                        onClick={() => setImgKind(k)}
+                        className={`rounded-lg border py-1.5 text-xs font-medium capitalize transition ${
+                          imgKind === k
+                            ? 'border-cyan-400/50 bg-cyan-400/15 text-cyan-200'
+                            : 'border-slate-700/70 bg-slate-900/60 text-slate-400'
+                        }`}
+                      >
+                        {k}
+                      </button>
+                    ))}
+                  </div>
+
+                  <label className="flex cursor-pointer flex-col items-center justify-center rounded-xl border border-dashed border-slate-600/80 bg-slate-900/50 px-3 py-4 text-center transition hover:border-violet-400/50 hover:bg-slate-900/80">
+                    <span className="text-xs font-medium text-slate-200">
+                      {uploadImg ? uploadImg.name : 'Select handwritten note or diagram'}
+                    </span>
+                    <span className="mt-0.5 text-[11px] text-slate-400">
+                      {uploadImg ? formatBytes(uploadImg.size) : 'PNG, JPG, WEBP via Gemini Vision'}
+                    </span>
+                    <input
+                      type="file"
+                      accept="image/*"
+                      onChange={(e) => setUploadImg(e.target.files?.[0] || null)}
+                      className="hidden"
+                    />
+                  </label>
+
+                  {imgPreviewUrl ? (
+                    <img
+                      src={imgPreviewUrl}
+                      alt="Selected preview"
+                      className="max-h-36 w-full rounded-xl border border-slate-700/70 object-contain bg-slate-950/70"
+                    />
+                  ) : null}
+
+                  <button
+                    className="w-full rounded-xl bg-gradient-to-r from-violet-500 to-cyan-500 px-3 py-2 text-xs font-semibold text-slate-950 shadow-lg shadow-violet-500/20 transition hover:brightness-110 disabled:opacity-40"
+                    disabled={!uploadImg || !subject.trim() || busy}
+                    onClick={() => onIngestImage()}
+                  >
+                    {busy ? 'Extracting...' : 'Extract & Index Image'}
+                  </button>
+                </div>
+              ) : null}
+
+              {ingestTab === 'notes' ? (
+                <div className="glass-subpanel rounded-xl p-3 space-y-2.5">
+                  <input
+                    className="w-full rounded-xl border border-slate-700/80 bg-slate-900/80 px-3 py-1.5 text-xs text-white placeholder-slate-500 outline-none focus:border-cyan-400/60"
+                    value={notesSource}
+                    onChange={(e) => setNotesSource(e.target.value)}
+                    placeholder="Source label (e.g. lecture-04-notes)"
+                  />
+                  <textarea
+                    className="min-h-28 w-full rounded-xl border border-slate-700/80 bg-slate-900/80 p-2.5 text-xs text-slate-100 placeholder-slate-500 outline-none focus:border-cyan-400/60"
+                    value={notes}
+                    onChange={(e) => setNotes(e.target.value)}
+                    placeholder="Paste definitions, derivations, or formulas..."
+                  />
+                  <button
+                    className="w-full rounded-xl bg-gradient-to-r from-cyan-500 to-emerald-400 px-3 py-2 text-xs font-semibold text-slate-950 shadow-lg shadow-cyan-500/20 transition hover:brightness-110 disabled:opacity-40"
+                    disabled={!notes.trim() || !subject.trim() || busy}
+                    onClick={() => onIngestNotes()}
+                  >
+                    {busy ? 'Embedding...' : 'Ingest Notes'}
+                  </button>
+                </div>
+              ) : null}
+
+              {ingestSuccess ? (
+                <div className="rounded-xl border border-emerald-400/30 bg-emerald-500/10 px-3 py-2.5 text-xs text-emerald-200">
+                  Indexed <span className="font-semibold">{ingestSuccess.chunks_added}</span> chunk(s) from{' '}
+                  <span className="font-mono">{ingestSuccess.source_name}</span> into{' '}
+                  <span className="font-semibold">{ingestSuccess.subject}</span>.
+                </div>
+              ) : null}
+
+              {error ? (
+                <div className="flex items-start justify-between gap-2 rounded-xl border border-rose-400/35 bg-rose-500/10 px-3 py-2.5 text-xs text-rose-200">
+                  <span>{error}</span>
+                  <button className="shrink-0 text-rose-300 hover:text-white" onClick={() => setError(null)}>
+                    ✕
+                  </button>
+                </div>
+              ) : null}
+            </section>
+          </aside>
+
+          {/* Right Main Area: Chat */}
+          <section className="glass-panel flex min-h-[74vh] flex-col rounded-2xl lg:col-span-8">
+            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800/80 px-5 py-3.5">
+              <div className="flex flex-wrap items-center gap-2 text-xs">
+                <span className="font-semibold text-white">Study Chat</span>
+                <span className="rounded-md bg-slate-800/90 px-2 py-0.5 font-mono text-[11px] text-cyan-300 border border-slate-700">
+                  {subject || 'No subject'}
+                </span>
+                {unit.trim() ? (
+                  <span className="rounded-md bg-slate-800/90 px-2 py-0.5 text-[11px] text-slate-300 border border-slate-700">
+                    {unit.trim()}
+                  </span>
+                ) : null}
+                {topic.trim() ? (
+                  <span className="rounded-md bg-slate-800/90 px-2 py-0.5 text-[11px] text-slate-300 border border-slate-700">
+                    {topic.trim()}
+                  </span>
+                ) : null}
+                <span className="rounded-md bg-violet-500/15 px-2 py-0.5 text-[11px] text-violet-200 border border-violet-400/25">
+                  {activeModeLabel}
+                </span>
+              </div>
+
+              {messages.length > 0 ? (
                 <button
-                  className="text-xs rounded border px-2 py-1 disabled:opacity-50"
-                  disabled={busy || speech.listening}
-                  onClick={() =>
-                    speech.start(
-                      (t) => setQuestion((q) => (q ? q + ' ' : '') + t),
-                      () => setError('Voice input error')
-                    )
-                  }
+                  type="button"
+                  onClick={() => setMessages([])}
+                  disabled={busy}
+                  className="rounded-lg border border-slate-700/80 bg-slate-900/70 px-2.5 py-1 text-[11px] text-slate-300 transition hover:border-slate-500 hover:text-white disabled:opacity-40"
                 >
-                  {speech.listening ? 'Listening…' : 'Voice → Text'}
+                  Clear chat
                 </button>
-              ) : (
-                <div className="text-xs text-gray-400">Voice not supported in this browser</div>
-              )}
+              ) : null}
             </div>
-          </div>
-        </section>
-      </main>
+
+            <div className="flex-1 space-y-4 overflow-y-auto p-5">
+              {messages.length === 0 ? (
+                <div className="flex h-full flex-col items-center justify-center py-10 text-center">
+                  <div className="mb-3 flex h-12 w-12 items-center justify-center rounded-2xl border border-cyan-400/25 bg-cyan-500/10 text-cyan-300">
+                    <svg className="h-6 w-6" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={1.7}>
+                      <path strokeLinecap="round" strokeLinejoin="round" d="M8 10h.01M12 10h.01M16 10h.01M9 16H5a2 2 0 01-2-2V6a2 2 0 012-2h14a2 2 0 012 2v8a2 2 0 01-2 2h-5l-5 5v-5z" />
+                    </svg>
+                  </div>
+                  <h3 className="text-base font-semibold text-white">Ready to study {subject || 'your subject'}</h3>
+                  <p className="mt-1 max-w-md text-xs text-slate-400">
+                    Upload PDFs, handwritten notes, or diagrams on the left for grounded citations, or ask directly for structured exam-ready answers + quiz practice.
+                  </p>
+
+                  <div className="mt-5 flex flex-wrap justify-center gap-2">
+                    {STARTER_PROMPTS.map((p) => (
+                      <button
+                        key={p}
+                        type="button"
+                        disabled={busy || subject.trim().length < 2}
+                        onClick={() => onAskStream(p)}
+                        className="rounded-xl border border-slate-700/80 bg-slate-900/70 px-3 py-2 text-xs text-slate-300 transition hover:border-cyan-400/50 hover:bg-slate-800/80 hover:text-white disabled:opacity-40"
+                      >
+                        {p}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              ) : null}
+
+              {messages.map((m, idx) => (
+                <div key={idx} className={m.role === 'user' ? 'flex justify-end' : 'flex justify-start'}>
+                  {m.role === 'user' ? (
+                    <div className="max-w-[82%] rounded-2xl rounded-br-sm bg-gradient-to-br from-cyan-500/25 to-violet-500/25 border border-cyan-400/30 px-4 py-2.5 text-sm text-white shadow-md">
+                      {m.text}
+                    </div>
+                  ) : (
+                    <div className="w-full max-w-[92%] rounded-2xl rounded-bl-sm border border-slate-700/70 bg-slate-900/75 px-4 py-3.5 shadow-lg">
+                      <div className="mb-2 flex items-center justify-between border-b border-slate-800/80 pb-1.5">
+                        <span className="text-[11px] font-semibold uppercase tracking-wider text-cyan-300">
+                          Professor AI
+                        </span>
+                        {m.text ? (
+                          <button
+                            type="button"
+                            onClick={() => copyAnswer(m.text, idx)}
+                            className="text-[11px] text-slate-400 transition hover:text-cyan-200"
+                          >
+                            {copiedIdx === idx ? 'Copied!' : 'Copy'}
+                          </button>
+                        ) : null}
+                      </div>
+
+                      {m.text ? (
+                        <FormattedMessage text={m.text} />
+                      ) : (
+                        <div className="flex items-center gap-2 text-xs text-slate-400">
+                          <span className="h-2 w-2 rounded-full bg-cyan-400 animate-ping" />
+                          Retrieving context &amp; generating exam answer...
+                        </div>
+                      )}
+
+                      {m.chunks && m.chunks.length > 0 ? (
+                        <div className="mt-3 flex flex-wrap items-center gap-1.5 border-t border-slate-800/80 pt-2.5">
+                          <span className="text-[11px] font-medium text-slate-400 mr-1">Sources:</span>
+                          {m.chunks.slice(0, 5).map((c, i) => (
+                            <span
+                              key={i}
+                              className="rounded-lg border border-cyan-400/20 bg-cyan-500/10 px-2 py-0.5 text-[11px] font-mono text-cyan-200"
+                            >
+                              {c.source_name}
+                              {c.page ? ` p.${c.page}` : ''}
+                            </span>
+                          ))}
+                        </div>
+                      ) : null}
+                    </div>
+                  )}
+                </div>
+              ))}
+              <div ref={bottomRef} />
+            </div>
+
+            {/* Composer */}
+            <div className="border-t border-slate-800/80 p-4">
+              <div className="flex flex-col gap-2 sm:flex-row">
+                <input
+                  className="flex-1 rounded-xl border border-slate-700/80 bg-slate-900/90 px-4 py-2.5 text-sm text-white placeholder-slate-500 outline-none transition focus:border-cyan-400/60 focus:ring-2 focus:ring-cyan-400/15"
+                  value={question}
+                  onChange={(e) => setQuestion(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter' && !e.shiftKey) {
+                      e.preventDefault()
+                      onAskStream().catch(() => {})
+                    }
+                  }}
+                  placeholder="Ask your B.Tech doubt (e.g. Explain Deadlock recovery methods)..."
+                  disabled={busy}
+                />
+
+                <div className="flex gap-2">
+                  <button
+                    type="button"
+                    className="rounded-xl bg-gradient-to-r from-cyan-400 to-violet-400 px-4 py-2.5 text-xs font-semibold text-slate-950 shadow-lg shadow-cyan-500/20 transition hover:brightness-110 disabled:opacity-40"
+                    onClick={() => onAskStream()}
+                    disabled={!canAsk}
+                  >
+                    Ask (Stream)
+                  </button>
+                  <button
+                    type="button"
+                    className="rounded-xl border border-slate-700 bg-slate-900/80 px-3.5 py-2.5 text-xs font-medium text-slate-200 transition hover:border-slate-500 hover:text-white disabled:opacity-40"
+                    onClick={() => onAskOnce()}
+                    disabled={!canAsk}
+                  >
+                    Ask
+                  </button>
+                </div>
+              </div>
+
+              <div className="mt-2.5 flex items-center justify-between text-[11px] text-slate-400">
+                <span>Press Enter to stream • Output includes Definition, Working, Example, Exam Answer &amp; Quiz</span>
+                {speech.supported ? (
+                  <button
+                    type="button"
+                    className={`rounded-lg border px-2.5 py-1 transition disabled:opacity-40 ${
+                      speech.listening
+                        ? 'border-rose-400/50 bg-rose-500/15 text-rose-200 animate-pulse'
+                        : 'border-slate-700/80 bg-slate-900/70 text-slate-300 hover:border-cyan-400/40'
+                    }`}
+                    disabled={busy || speech.listening}
+                    onClick={() =>
+                      speech.start(
+                        (t) => setQuestion((q) => (q ? q + ' ' : '') + t),
+                        () => setError('Voice input error')
+                      )
+                    }
+                  >
+                    {speech.listening ? 'Listening...' : 'Voice Input'}
+                  </button>
+                ) : (
+                  <span className="text-slate-500">Voice unsupported in browser</span>
+                )}
+              </div>
+            </div>
+          </section>
+        </main>
+      </div>
     </div>
   )
 }

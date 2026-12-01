@@ -13,3 +13,11 @@ export type ChatResponse = {
   answer: string
   chunks_used: ChunkRef[]
 }
+
+export type IngestResponse = {
+  subject: string
+  chunks_added: number
+  source_name: string
+  source_type: string
+  details?: Record<string, unknown>
+}

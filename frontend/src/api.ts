@@ -1,4 +1,4 @@
-import type { AnswerMode, ChatResponse } from './types'
+import type { AnswerMode, ChatResponse, IngestResponse } from './types'
 
 const DEFAULT_BACKEND = 'http://localhost:8000'
 
@@ -22,6 +22,15 @@ async function httpJson<T>(path: string, init?: RequestInit): Promise<T> {
   return (await res.json()) as T
 }
 
+export async function checkHealth(): Promise<boolean> {
+  try {
+    const res = await httpJson<{ ok: boolean }>('/health')
+    return Boolean(res?.ok)
+  } catch {
+    return false
+  }
+}
+
 export async function listSubjects(): Promise<string[]> {
   const res = await httpJson<{ subjects: string[] }>('/subjects')
   return res.subjects
@@ -33,7 +42,7 @@ export async function ingestText(params: {
   topic?: string
   source_name?: string
   text: string
-}): Promise<void> {
+}): Promise<IngestResponse> {
   const fd = new FormData()
   fd.set('subject', params.subject)
   if (params.unit) fd.set('unit', params.unit)
@@ -43,6 +52,7 @@ export async function ingestText(params: {
 
   const res = await fetch(`${backendUrl()}/ingest/text`, { method: 'POST', body: fd })
   if (!res.ok) throw new Error((await res.text()) || `HTTP ${res.status}`)
+  return (await res.json()) as IngestResponse
 }
 
 export async function ingestPdf(params: {
@@ -50,7 +60,7 @@ export async function ingestPdf(params: {
   unit?: string
   topic?: string
   file: File
-}): Promise<void> {
+}): Promise<IngestResponse> {
   const fd = new FormData()
   fd.set('subject', params.subject)
   if (params.unit) fd.set('unit', params.unit)
@@ -59,6 +69,7 @@ export async function ingestPdf(params: {
 
   const res = await fetch(`${backendUrl()}/ingest/pdf`, { method: 'POST', body: fd })
   if (!res.ok) throw new Error((await res.text()) || `HTTP ${res.status}`)
+  return (await res.json()) as IngestResponse
 }
 
 export async function ingestImage(params: {
@@ -67,7 +78,7 @@ export async function ingestImage(params: {
   topic?: string
   kind: 'handwritten' | 'diagram'
   file: File
-}): Promise<void> {
+}): Promise<IngestResponse> {
   const fd = new FormData()
   fd.set('subject', params.subject)
   if (params.unit) fd.set('unit', params.unit)
@@ -77,6 +88,7 @@ export async function ingestImage(params: {
 
   const res = await fetch(`${backendUrl()}/ingest/image`, { method: 'POST', body: fd })
   if (!res.ok) throw new Error((await res.text()) || `HTTP ${res.status}`)
+  return (await res.json()) as IngestResponse
 }
 
 export async function chatOnce(params: {
