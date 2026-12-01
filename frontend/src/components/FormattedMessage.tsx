@@ -1,34 +1,98 @@
 import React from 'react'
 
-function renderInline(text: string): React.ReactNode[] {
-  const parts = text.split(/(`[^`]+`|\*\*[^*]+\*\*)/g)
-  return parts.map((part, idx) => {
-    if (part.startsWith('`') && part.endsWith('`') && part.length >= 2) {
-      return (
+function cleanMathSymbols(text: string): string {
+  return text.replace(/\$([^$\n]+)\$/g, (_, expr: string) => {
+    return expr
+      .replace(/\\rightarrow|\\to/g, '→')
+      .replace(/\\leftarrow/g, '←')
+      .replace(/\\leftrightarrow/g, '↔')
+      .replace(/\\Rightarrow/g, '⇒')
+      .replace(/\\ge|\\geq/g, '≥')
+      .replace(/\\le|\\leq/g, '≤')
+      .replace(/\\neq|\\ne/g, '≠')
+      .replace(/\\approx/g, '≈')
+      .replace(/\\times/g, '×')
+      .replace(/\\cdot/g, '·')
+      .replace(/\\in/g, '∈')
+      .replace(/\\cup/g, '∪')
+      .replace(/\\cap/g, '∩')
+      .replace(/\\emptyset/g, '∅')
+      .trim()
+  })
+}
+
+function renderInline(text: string, keyPrefix = 'in'): React.ReactNode[] {
+  const normalized = cleanMathSymbols(text)
+  const tokenRe = /(`[^`]+`|\*\*[^*]+\*\*|\*[^*\n]+\*)/g
+  const nodes: React.ReactNode[] = []
+  let lastIdx = 0
+  let match: RegExpExecArray | null
+  let partIdx = 0
+
+  while ((match = tokenRe.exec(normalized)) !== null) {
+    if (match.index > lastIdx) {
+      nodes.push(normalized.slice(lastIdx, match.index))
+    }
+
+    const token = match[0]
+    const key = `${keyPrefix}-${partIdx++}`
+
+    if (token.startsWith('`') && token.endsWith('`') && token.length >= 2) {
+      nodes.push(
         <code
-          key={idx}
+          key={key}
           className="rounded bg-slate-800/90 px-1.5 py-0.5 text-[0.85em] font-mono text-cyan-300 border border-cyan-500/20"
         >
-          {part.slice(1, -1)}
+          {token.slice(1, -1)}
         </code>
       )
-    }
-    if (part.startsWith('**') && part.endsWith('**') && part.length >= 4) {
-      return (
-        <strong key={idx} className="font-semibold text-white">
-          {part.slice(2, -2)}
+    } else if (token.startsWith('**') && token.endsWith('**') && token.length >= 4) {
+      nodes.push(
+        <strong key={key} className="font-semibold text-white">
+          {renderInline(token.slice(2, -2), `${key}-b`)}
         </strong>
       )
+    } else if (token.startsWith('*') && token.endsWith('*') && token.length >= 2) {
+      nodes.push(
+        <em key={key} className="italic text-slate-200">
+          {renderInline(token.slice(1, -1), `${key}-i`)}
+        </em>
+      )
     }
-    return <React.Fragment key={idx}>{part}</React.Fragment>
-  })
+
+    lastIdx = match.index + token.length
+  }
+
+  if (lastIdx < normalized.length) {
+    nodes.push(normalized.slice(lastIdx))
+  }
+
+  return nodes
+}
+
+function parseTableRow(line: string): string[] {
+  const trimmed = line.trim()
+  const inner = trimmed.replace(/^\|/, '').replace(/\|$/, '')
+  return inner.split('|').map((cell) => cell.trim())
+}
+
+function isTableSeparator(line: string): boolean {
+  const trimmed = line.trim()
+  if (!trimmed.includes('|')) return false
+  const cells = parseTableRow(trimmed)
+  return cells.length > 0 && cells.every((c) => /^:?-{2,}:?$/.test(c))
+}
+
+function isTableLine(line: string): boolean {
+  const trimmed = line.trim()
+  return trimmed.startsWith('|') && trimmed.includes('|', 1)
 }
 
 export function FormattedMessage({ text }: { text: string }) {
   const segments = text.split(/(```[\s\S]*?```)/g)
 
   return (
-    <div className="space-y-2 text-sm leading-relaxed text-slate-200">
+    <div className="space-y-2 text-sm leading-relaxed text-slate-200 break-words">
       {segments.map((seg, segIdx) => {
         if (seg.startsWith('```') && seg.endsWith('```')) {
           const inner = seg.slice(3, -3)
@@ -48,58 +112,134 @@ export function FormattedMessage({ text }: { text: string }) {
         }
 
         const lines = seg.split('\n')
+        const blocks: React.ReactNode[] = []
+
+        for (let i = 0; i < lines.length; i++) {
+          const line = lines[i]
+          const trimmed = line.trim()
+
+          if (
+            i + 1 < lines.length &&
+            isTableLine(line) &&
+            isTableSeparator(lines[i + 1])
+          ) {
+            const headers = parseTableRow(line)
+            const rows: string[][] = []
+            i += 2
+            while (i < lines.length && isTableLine(lines[i]) && !isTableSeparator(lines[i])) {
+              rows.push(parseTableRow(lines[i]))
+              i++
+            }
+            i -= 1
+
+            blocks.push(
+              <div key={`tbl-${segIdx}-${i}`} className="my-2 overflow-x-auto rounded-xl border border-slate-700/70 bg-slate-950/60">
+                <table className="min-w-full border-collapse text-left text-xs">
+                  <thead className="bg-slate-900/90 text-cyan-200">
+                    <tr>
+                      {headers.map((h, hi) => (
+                        <th key={hi} className="border-b border-slate-700/70 px-3 py-2 font-semibold whitespace-nowrap">
+                          {renderInline(h, `th-${segIdx}-${i}-${hi}`)}
+                        </th>
+                      ))}
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-800/80">
+                    {rows.map((row, ri) => (
+                      <tr key={ri} className="hover:bg-slate-800/30">
+                        {headers.map((_, ci) => (
+                          <td key={ci} className="px-3 py-2 text-slate-200 align-top">
+                            {renderInline(row[ci] ?? '', `td-${segIdx}-${i}-${ri}-${ci}`)}
+                          </td>
+                        ))}
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )
+            continue
+          }
+
+          if (!trimmed) {
+            blocks.push(<div key={`sp-${segIdx}-${i}`} className="h-1" />)
+            continue
+          }
+
+          if (trimmed.startsWith('#### ')) {
+            blocks.push(
+              <h5 key={`h5-${segIdx}-${i}`} className="pt-1 text-xs font-semibold uppercase tracking-wide text-violet-300">
+                {renderInline(trimmed.slice(5), `h5-${segIdx}-${i}`)}
+              </h5>
+            )
+            continue
+          }
+
+          if (trimmed.startsWith('### ')) {
+            blocks.push(
+              <h4 key={`h4-${segIdx}-${i}`} className="pt-1.5 text-sm font-semibold text-cyan-300">
+                {renderInline(trimmed.slice(4), `h4-${segIdx}-${i}`)}
+              </h4>
+            )
+            continue
+          }
+
+          if (trimmed.startsWith('## ')) {
+            blocks.push(
+              <h3 key={`h3-${segIdx}-${i}`} className="pt-2 text-[15px] font-semibold text-cyan-200">
+                {renderInline(trimmed.slice(3), `h3-${segIdx}-${i}`)}
+              </h3>
+            )
+            continue
+          }
+
+          if (trimmed.startsWith('# ')) {
+            blocks.push(
+              <h2 key={`h2-${segIdx}-${i}`} className="pt-2 text-base font-bold text-white">
+                {renderInline(trimmed.slice(2), `h2-${segIdx}-${i}`)}
+              </h2>
+            )
+            continue
+          }
+
+          if (/^[-*]\s+/.test(trimmed)) {
+            blocks.push(
+              <div key={`ul-${segIdx}-${i}`} className="flex gap-2 pl-1">
+                <span className="mt-2 h-1.5 w-1.5 shrink-0 rounded-full bg-cyan-400" />
+                <span>{renderInline(trimmed.replace(/^[-*]\s+/, ''), `ul-${segIdx}-${i}`)}</span>
+              </div>
+            )
+            continue
+          }
+
+          if (/^\d+[.)]\s+/.test(trimmed)) {
+            const match = trimmed.match(/^(\d+[.)])\s+(.*)$/)
+            if (match) {
+              blocks.push(
+                <div key={`ol-${segIdx}-${i}`} className="flex gap-2 pl-1">
+                  <span className="shrink-0 font-mono text-xs font-semibold text-violet-300 mt-0.5">
+                    {match[1]}
+                  </span>
+                  <span>{renderInline(match[2], `ol-${segIdx}-${i}`)}</span>
+                </div>
+              )
+              continue
+            }
+          }
+
+          if (trimmed === '---' || trimmed === '***') {
+            blocks.push(<hr key={`hr-${segIdx}-${i}`} className="my-2 border-slate-700/60" />)
+            continue
+          }
+
+          blocks.push(
+            <p key={`p-${segIdx}-${i}`}>{renderInline(line, `p-${segIdx}-${i}`)}</p>
+          )
+        }
+
         return (
           <div key={segIdx} className="space-y-1.5">
-            {lines.map((line, i) => {
-              const trimmed = line.trim()
-              if (!trimmed) return <div key={i} className="h-1" />
-
-              if (trimmed.startsWith('### ')) {
-                return (
-                  <h4 key={i} className="pt-1 text-sm font-semibold text-cyan-300">
-                    {renderInline(trimmed.slice(4))}
-                  </h4>
-                )
-              }
-              if (trimmed.startsWith('## ')) {
-                return (
-                  <h3 key={i} className="pt-1.5 text-[15px] font-semibold text-cyan-200">
-                    {renderInline(trimmed.slice(3))}
-                  </h3>
-                )
-              }
-              if (trimmed.startsWith('# ')) {
-                return (
-                  <h2 key={i} className="pt-1.5 text-base font-bold text-white">
-                    {renderInline(trimmed.slice(2))}
-                  </h2>
-                )
-              }
-              if (/^[-*]\s+/.test(trimmed)) {
-                return (
-                  <div key={i} className="flex gap-2 pl-1">
-                    <span className="mt-1.5 h-1.5 w-1.5 shrink-0 rounded-full bg-cyan-400" />
-                    <span>{renderInline(trimmed.replace(/^[-*]\s+/, ''))}</span>
-                  </div>
-                )
-              }
-              if (/^\d+[.)]\s+/.test(trimmed)) {
-                const match = trimmed.match(/^(\d+[.)])\s+(.*)$/)
-                if (match) {
-                  return (
-                    <div key={i} className="flex gap-2 pl-1">
-                      <span className="shrink-0 font-mono text-xs font-semibold text-violet-300 mt-0.5">{match[1]}</span>
-                      <span>{renderInline(match[2])}</span>
-                    </div>
-                  )
-                }
-              }
-              if (trimmed === '---' || trimmed === '***') {
-                return <hr key={i} className="border-slate-700/60 my-2" />
-              }
-
-              return <p key={i}>{renderInline(line)}</p>
-            })}
+            {blocks}
           </div>
         )
       })}
